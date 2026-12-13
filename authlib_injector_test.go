@@ -3,12 +3,106 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/stretchr/testify/assert"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
+
+func TestServerRoutes(t *testing.T) {
+	t.Parallel()
+	for _, scheme := range []string{"http:", "https:"} {
+		const base = "//example.org:8443/drasl"
+		app := App{
+			AuthlibInjectorURL: scheme + base + "/authlib-injector",
+			AuthURL:            scheme + base + "/auth",
+			ServicesURL:        scheme + base + "/services",
+			DiscoveryURL:       scheme + base + "/discovery",
+		}
+		assert.Equal(t, authlibInjectorRoutes{
+			"api.mojang.com":                  base + "/authlib-injector/api",
+			"authserver.mojang.com":           base + "/auth",
+			"sessionserver.mojang.com":        base + "/authlib-injector/sessionserver",
+			"api.minecraftservices.com":       base + "/services",
+			"discovery.minecraftservices.com": base + "/discovery",
+		}, app.authlibInjectorRoutes())
+
+		app.ServicesURL = "http://services.example.org/api"
+		if scheme == "http:" {
+			app.ServicesURL = "https://services.example.org/api"
+		}
+		assert.Equal(t, app.ServicesURL, app.authlibInjectorRoutes()["api.minecraftservices.com"])
+	}
+}
+
+func TestFallbackServerRoutes(t *testing.T) {
+	t.Parallel()
+	const account = "api.mojang.com"
+	const session = "sessionserver.mojang.com"
+	const dest = "//example.org:8443"
+	var routes authlibInjectorRoutes
+	for _, scheme := range []string{"http:", "https:"} {
+		fallback := scheme + "//legacy.example.org/api"
+		for _, prefix := range []string{"", "http:", "https:"} {
+			data := Unwrap(json.Marshal(map[string]string{account: prefix + dest + "/account"}))
+			assert.NoError(t, json.Unmarshal(data, &routes))
+			if prefix == "" {
+				prefix = scheme
+			}
+			assert.Equal(t, prefix+dest+"/account", routes.base(account, fallback))
+			assert.Equal(t, fallback, routes.base(session, fallback))
+		}
+	}
+
+	data := []byte(`{
+		"api.mojang.com": "HTTPS://Example.org/Account",
+		"sessionserver.mojang.com": "hTtP://example.org:8080/Session",
+		"api.minecraftservices.com": 1e999
+	}`)
+	assert.NoError(t, json.Unmarshal(data, &routes))
+	assert.Equal(t, authlibInjectorRoutes{
+		account: "HTTPS://Example.org/Account",
+		session: "hTtP://example.org:8080/Session",
+	}, routes)
+
+	for _, bad := range []any{
+		nil, 42, false, "ftp://example.org", "http:/host", "https://host/", "wss://host",
+		"//bad/", "//user@bad", "//bad:0", "//bad:65536", "//[127.0.0.1]", "//bad/a b", "//bad?q", "//bad#",
+	} {
+		data := Unwrap(json.Marshal(map[string]any{account: dest + "/account", session: bad}))
+		assert.NoError(t, json.Unmarshal(data, &routes))
+		assert.Equal(t, dest+"/account", routes[account])
+		assert.Equal(t, "legacy", routes.base(session, "legacy"))
+	}
+}
+
+func TestFallbackRouteDiscovery(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/entry", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/site/index", http.StatusFound)
+	})
+	mux.HandleFunc("/site/index", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Authlib-Injector-API-Location", "../ali/")
+	})
+	mux.HandleFunc("/ali/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"serverRoutes":{"api.mojang.com":"//accounts.example.org/base","sessionserver.mojang.com":"//bad/"}}`))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	config := (&TestSuite{}).ToFallbackAPIServerAuthlibInjector(&App{AuthlibInjectorURL: server.URL + "/entry"}, "Test")
+	fallback, err := NewFallbackAPIServer(&config)
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.Equal(t, "http://accounts.example.org/base/profiles/minecraft", fallback.ProfilesGetManyByNameURL)
+	assert.Equal(t, server.URL+"/ali/sessionserver/session/minecraft/hasJoined", fallback.SessionVerifyURL)
+	assert.Equal(t, server.URL+"/ali/sessionserver/session/minecraft/profile", fallback.SessionGetProfileByIDURL)
+}
 
 func TestAuthlibInjector(t *testing.T) {
 	t.Parallel()
@@ -53,7 +147,7 @@ func (ts *TestSuite) testAuthlibInjectorRoot(t *testing.T) {
 	var response authlibInjectorResponse
 	assert.Nil(t, json.NewDecoder(rec.Body).Decode(&response))
 
-	// Just check the important stuff here
+	assert.Equal(t, ts.App.authlibInjectorRoutes(), response.ServerRoutes)
 	assert.Equal(t, ts.App.FrontEndURL, response.Meta.Links.Homepage)
 	assert.Equal(t, Unwrap(url.JoinPath(ts.App.FrontEndURL, "web/registration")), response.Meta.Links.Register)
 	assert.Equal(t, []string{ts.App.Config.Domain}, response.SkinDomains)
