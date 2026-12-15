@@ -1,0 +1,235 @@
+{{ template "layout" . }}
+
+{{ define "title" }}{{ call .T "Report" }}{{ end }}
+{{ define "body-class" }}moderation-page{{ end }}
+
+{{ define "content" }}
+  {{ template "header" . }}
+  {{ template "admin-nav" . }}
+  <header class="section-heading">
+  <h1>
+    {{ call .T "Report" }}:
+    {{ if eq .Report.Type "CHAT" }}
+      {{ call .T "Chat" }}
+    {{ else if eq .Report.Type "USERNAME" }}
+      {{ call .T "Name" }}
+    {{ else }}
+      {{ call .T "Textures" }}
+    {{ end }}
+
+  </h1>
+    <span class="moderation-status" data-status="{{ .Report.Status }}">{{ call .T (ReportStateLabel .Report.Status) }}</span>
+  </header>
+
+  {{ if eq .Report.Attestation "ATTESTED" }}
+    <p class="report-notice success-message">
+      {{ call .T "Attested! All messages were verified successfully." }}
+    </p>
+  {{ else if eq .Report.Attestation "PARTIAL" }}
+    <p class="report-notice warning-message">
+      {{ call .T "Warning! Some messages could not be attested. The evidence may have been altered, or it may contain fallback users." }}
+    </p>
+  {{ else if eq .Report.Type "CHAT" }}
+    <p class="report-notice warning-message">
+      {{ call .T "Warning! This chat report contains no verified attestation and cannot be trusted without careful review." }}
+    </p>
+  {{ end }}
+
+
+  <dl class="report-details">
+    <dt>{{ call .T "Reporter" }}</dt>
+    <dd>{{ .ReporterName }}</dd>
+    <dt>{{ call .T "Reported player" }}</dt>
+    <dd>{{ .ReportedName }}</dd>
+    {{ if .Report.RawReason.Valid }}
+      <dt>{{ call .T "Reason" }}</dt>
+      <dd>
+        {{ call .T (ReportReasonLabel .Report.Reason.String) }}
+        <small>({{ .Report.RawReason.String }})</small>
+      </dd>
+    {{ end }}
+    {{ if .Report.OpinionComments }}
+      <dt>{{ call .T "Comments" }}</dt>
+      <dd>{{ .Report.OpinionComments }}</dd>
+    {{ end }}
+    <dt>{{ call .T "Client" }}</dt>
+    <dd>{{ .Report.ClientVersion }} {{ .Report.ClientLocale }}</dd>
+    {{ if .Report.Resolution }}
+      <dt>{{ call .T "Resolution" }}</dt>
+      <dd>{{ call .T (ReportStateLabel .Report.Resolution) }}</dd>
+    {{ end }}
+  </dl>
+
+  {{ if eq .Report.Type "CHAT" }}
+    <h2>{{ call .T "Messages" }}</h2>
+    {{ range $message := .Evidence }}
+      <article class="report-message" style="border: 1px solid; padding: .75rem; margin: .5rem 0;" {{ if $message.MessageReported }}data-reported{{ end }}>
+        <header>
+          <strong>{{ $message.PlayerName }}</strong>
+          {{ if $message.MessageReported }}<small>{{ call $.T "Selected by reporter" }}</small>{{ end }}
+          {{ if ne $message.Status "VERIFIED" }}
+            <mark>{{ call $.T (ReportStateLabel $message.Status) }}</mark>
+          {{ end }}
+        </header>
+        <p>{{ $message.Message }}</p>
+        {{ if $message.Problem }}<small>{{ $message.Problem }}</small>{{ end }}
+      </article>
+    {{ end }}
+  {{ else if eq .Report.Type "USERNAME" }}
+    <h2>{{ call .T "Reported name" }}</h2>
+    {{ if .Report.CapturedName.Valid }}
+      <p><strong>{{ .Report.CapturedName.String }}</strong></p>
+    {{ else }}
+      <p>{{ call .T "No local name snapshot is available." }}</p>
+    {{ end }}
+  {{ else }}
+    <h2>{{ call .T "Reported textures" }}</h2>
+    {{ if or .Report.CapturedSkinHash.Valid .Report.CapturedCapeHash.Valid }}
+      {{ $textureURL := printf "%s/web/admin/reports/%s/texture" .App.FrontEndURL .Report.ID }}
+      <div id="report-skin-container" class="report-texture-preview">
+        <canvas id="report-skin-canvas" data-model="{{ .Report.CapturedSkinModel }}" hidden></canvas>
+        <div id="report-texture-fallback">
+          {{ if .Report.CapturedSkinHash.Valid }}
+            <img data-texture="skin" src="{{ $textureURL }}/skin" alt="{{ call .T "Skin" }}" width="128" height="128" />
+          {{ end }}
+          {{ if .Report.CapturedCapeHash.Valid }}
+            <img data-texture="cape" src="{{ $textureURL }}/cape" alt="{{ call .T "Cape" }}" width="128" height="128" />
+          {{ end }}
+        </div>
+      </div>
+      {{ if and .Report.CapturedSkinHash.Valid .Report.CapturedCapeHash.Valid }}
+        <div id="report-texture-controls">
+          <button type="button" data-texture-mode="skin">{{ call .T "Skin" }}</button>
+          <button type="button" data-texture-mode="cape">{{ call .T "Cape" }}</button>
+          <button type="button" data-texture-mode="both" aria-pressed="true">{{ call .T "Skin and cape" }}</button>
+        </div>
+      {{ end }}
+    {{ else }}
+      <p>{{ call .T "No retained texture snapshot is available." }}</p>
+    {{ end }}
+  {{ end }}
+
+  {{ if eq .Report.Status "OPEN" }}
+    <section class="report-resolution">
+    <h2>{{ call .T "Resolve report" }}</h2>
+    <form
+      method="post"
+      action="{{ .App.FrontEndURL }}/web/admin/reports/{{ .Report.ID }}/action"
+      class="moderation-form"
+      {{ if eq .Report.Type "CHAT" }}data-ban-form{{ end }}
+    >
+      {{ if eq .Report.Type "CHAT" }}
+        <fieldset>
+          <legend>{{ call .T "Report participants" }}</legend>
+          {{ range $participant := .Participants }}
+            <label>{{ $participant.Player.Name }}{{ if $participant.IsReporter }}
+                ({{ call $.T "reporter" }})
+              {{ end }}{{ if $participant.IsReported }}
+                ({{ call $.T "reported" }})
+              {{ end }}<br />
+              <select name="banTarget" {{ if $participant.Disabled }}disabled{{ end }}>
+                <option value="">{{ call $.T "Do not ban" }}</option>
+                <option value="PLAYER:{{ $participant.Player.UUID }}" {{ if or $participant.PlayerBanActive $participant.UserBanActive }}disabled{{ end }}>{{ call $.T "Specific player" }}</option>
+                <option value="USER:{{ $participant.Player.UUID }}" {{ if $participant.UserBanActive }}disabled{{ end }}>{{ call $.T "Entire user" }}</option>
+              </select>
+              {{ if $participant.Player.User.IsAdmin }}
+                — {{ call $.T "administrator" }}
+              {{ else if $participant.UserBanActive }}
+                — {{ call $.T "user already banned" }}
+              {{ else if $participant.PlayerBanActive }}
+                — {{ call $.T "player already banned" }}
+              {{ end }}
+            </label><br />
+          {{ end }}
+        </fieldset>
+        {{ template "ban-reason-fields" (BanReasonFields .T true) }}
+      {{ else if eq .Report.Type "SKIN" }}
+        <p>
+          <label
+            >{{ call .T "Textures to ban" }}<br /><select name="texture">
+              {{ if and .Report.CapturedSkinHash.Valid (not .SkinBanActive) }}
+                <option value="skin">{{ call .T "Skin" }}</option>
+              {{ end }}
+              {{ if and .Report.CapturedCapeHash.Valid (not .CapeBanActive) }}
+                <option value="cape">{{ call .T "Cape" }}</option>
+              {{ end }}
+              {{ if and .Report.CapturedSkinHash.Valid .Report.CapturedCapeHash.Valid (not .SkinBanActive) (not .CapeBanActive) }}
+                <option value="both">{{ call .T "Skin and cape" }}</option>
+              {{ end }}
+            </select></label
+          >
+        </p>
+      {{ end }}
+      <input type="hidden" name="returnUrl" value="{{ .URL }}" />
+      <div class="dialog-actions">
+        <button class="moderation-primary" type="submit" {{ if not .ActionAvailable }}disabled{{ end }}>{{ call .T "Apply ban and archive" }}</button>
+        <button type="submit" form="dismiss-report">{{ call .T "Dismiss" }}</button>
+      </div>
+    </form>
+    <form
+      method="post"
+      action="{{ .App.FrontEndURL }}/web/admin/reports/{{ .Report.ID }}/dismiss"
+      id="dismiss-report"
+      onsubmit="return confirm('{{ call .T "Dismiss this report?" }}');"
+    >
+      <input type="hidden" name="returnUrl" value="{{ .URL }}" />
+    </form>
+    </section>
+  {{ else }}
+    <form
+      method="post"
+      action="{{ .App.FrontEndURL }}/web/admin/reports/{{ .Report.ID }}/delete"
+      onsubmit="return confirm('{{ call .T "Delete this archived report? Bans created from it will remain active." }}');"
+    >
+      <button class="moderation-danger" type="submit">{{ call .T "Delete report" }}</button>
+    </form>
+  {{ end }}
+
+  {{ if and (eq .Report.Type "SKIN") (or .Report.CapturedSkinHash.Valid .Report.CapturedCapeHash.Valid) }}
+    <script type="module">
+      const canvas = document.getElementById("report-skin-canvas");
+      const fallback = document.getElementById("report-texture-fallback");
+      const skin = fallback.querySelector('[data-texture="skin"]');
+      const cape = fallback.querySelector('[data-texture="cape"]');
+      const buttons = document.querySelectorAll("[data-texture-mode]");
+      let viewer;
+      function showTextures(mode) {
+        if (skin) skin.hidden = mode === "cape";
+        if (cape) cape.hidden = mode === "skin";
+        if (viewer) {
+          viewer.playerObject.skin.visible = Boolean(skin) && mode !== "cape";
+          viewer.playerObject.cape.visible = Boolean(cape) && mode !== "skin";
+        }
+        for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.textureMode === mode));
+      }
+      let mode = skin && cape ? "both" : cape ? "cape" : "skin";
+      for (const button of buttons) {
+        button.addEventListener("click", () => {
+          mode = button.dataset.textureMode;
+          showTextures(mode);
+        });
+      }
+      try {
+        const { SkinViewer } = await import("{{ .App.PublicURL }}/bundle.js");
+        viewer = new SkinViewer({ canvas, width: 200, height: canvas.parentElement.clientHeight });
+        viewer.controls.enableZoom = false;
+        const models = { classic: "default", slim: "slim" };
+        await Promise.all([
+          skin && viewer.loadSkin(skin.src, { model: models[canvas.dataset.model] ?? "auto-detect" }),
+          cape && viewer.loadCape(cape.src),
+        ]);
+        fallback.hidden = true;
+        canvas.hidden = false;
+      } catch {
+        viewer?.dispose();
+        viewer = undefined;
+      }
+      showTextures(mode);
+    </script>
+  {{ end }}
+  {{ if and (eq .Report.Type "CHAT") (eq .Report.Status "OPEN") }}
+    {{ template "ban-form-script" . }}
+  {{ end }}
+
+  {{ template "footer" . }}
+{{ end }}

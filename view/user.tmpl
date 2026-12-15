@@ -1,12 +1,35 @@
 {{ template "layout" . }}
 
 {{ define "title" }}{{ call .T "%s's Account" .TargetUser.Username }}{{ end }}
+{{ define "body-class" }}profile-page{{ end }}
 
 {{ define "content" }}
 
   {{ template "header" . }}
 
   <h1 style="text-align: center;">{{ .TargetUser.Username }}</h1>
+
+  {{ if and .User.IsAdmin (not .TargetUser.IsAdmin) }}
+    <div class="admin-action-bar">
+      <label>{{ call .T "Ban…" }}
+        <select id="user-ban-target">
+          <option value="{{ .TargetUser.UUID }}" {{ if .TargetUserBanActive }}disabled{{ end }}>{{ call .T "Entire user" }}</option>
+          {{ range $player := .TargetUser.Players }}
+            <option value="{{ $player.UUID }}" {{ if index $.PlayerBanActive $player.UUID }}disabled{{ end }}>{{ call $.T "Player: %s" $player.Name }}</option>
+          {{ end }}
+        </select>
+      </label>
+      <button id="user-ban-button" class="moderation-danger" type="button" {{ if .TargetUserBanActive }}disabled{{ end }} onclick="openBanDialog('IDENTITY', userBanTarget.value)">{{ call .T "Ban…" }}</button>
+    </div>
+    <script>
+      const userBanTarget = document.getElementById("user-ban-target");
+      const userBanButton = document.getElementById("user-ban-button");
+      const syncBanButton = () => userBanButton.disabled = userBanTarget.selectedOptions[0]?.disabled ?? true;
+      userBanTarget.addEventListener("change", syncBanButton);
+      syncBanButton();
+    </script>
+    {{ template "ban-create-dialog" . }}
+  {{ end }}
 
   <div style="display: none">
     {{ range $player := .TargetUser.Players }}

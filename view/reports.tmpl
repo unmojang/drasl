@@ -1,0 +1,76 @@
+{{ template "layout" . }}
+
+{{ define "title" }}{{ call .T "Reports" }}{{ end }}
+{{ define "body-class" }}moderation-page{{ end }}
+
+{{ define "content" }}
+  {{ template "header" . }}
+  {{ template "admin-nav" . }}
+
+
+  <h1 class="moderation-heading">{{ call .T "Reports" }}</h1>
+
+  <form
+    method="get"
+    action="{{ .App.FrontEndURL }}/web/admin/reports"
+    class="admin-action-bar moderation-filters"
+  >
+    <label
+      >{{ call .T "Status" }}
+      <select name="status">
+        <option value="OPEN" {{ if eq .Status "OPEN" }}selected{{ end }}>{{ call .T "Open" }}</option>
+        <option value="ARCHIVED" {{ if eq .Status "ARCHIVED" }}selected{{ end }}>{{ call .T "Archived" }}</option>
+        <option value="ALL" {{ if not .Status }}selected{{ end }}>{{ call .T "All" }}</option>
+      </select>
+    </label>
+    <label
+      >{{ call .T "Category" }}
+      <select name="type">
+        <option value="ALL" {{ if not .ReportType }}selected{{ end }}>{{ call .T "All" }}</option>
+        <option value="CHAT" {{ if eq .ReportType "CHAT" }}selected{{ end }}>{{ call .T "Chat" }}</option>
+        <option value="USERNAME" {{ if eq .ReportType "USERNAME" }}selected{{ end }}>{{ call .T "Names" }}</option>
+        <option value="SKIN" {{ if eq .ReportType "SKIN" }}selected{{ end }}>{{ call .T "Textures" }}</option>
+      </select>
+    </label>
+    <button type="submit">{{ call .T "Filter" }}</button>
+  </form>
+
+  {{ if .Reports }}
+    <div class="moderation-table" role="region" aria-label="{{ call .T "Reports" }}" tabindex="0">
+    <table aria-label="{{ call .T "Reports" }}">
+      <thead>
+        <tr>
+          <th scope="col">{{ call .T "Reported player" }}</th>
+          <th scope="col">{{ call .T "Category" }}</th>
+          <th scope="col">{{ call .T "Trust" }}</th>
+          <th scope="col">{{ call .T "Status" }}</th>
+          <th scope="col">{{ call .T "Received" }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{ range $report := .Reports }}
+          <tr>
+            <th scope="row"><a href="{{ $.App.FrontEndURL }}/web/admin/reports/{{ $report.ID }}">{{ $report.ReportedPlayerName }}</a></th>
+            <td>{{ if eq $report.Type "CHAT" }}{{ call $.T "Chat" }}
+              {{ else if eq $report.Type "USERNAME" }}{{ call $.T "Name" }}
+              {{ else }}{{ call $.T "Textures" }}{{ end }}</td>
+            <td>
+              {{ if eq $report.Type "CHAT" }}
+                {{ call $.T (ReportStateLabel $report.Attestation) }}
+              {{ else }}
+                {{ call $.T "Does not apply" }}
+              {{ end }}
+            </td>
+            <td><span class="moderation-status" data-status="{{ $report.Status }}">{{ call $.T (ReportStateLabel $report.Status) }}</span></td>
+            <td>{{ $report.CreatedAt.Format "2006-01-02 15:04 MST" }}</td>
+          </tr>
+        {{ end }}
+      </tbody>
+    </table>
+    </div>
+  {{ else }}
+    <p class="moderation-empty">{{ call .T "No reports to show." }}</p>
+  {{ end }}
+
+  {{ template "footer" . }}
+{{ end }}

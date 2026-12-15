@@ -26,7 +26,7 @@
       {{ block "head" . }}{{ end }}
       <title>{{ block "title" . }}{{ end }}</title>
     </head>
-    <body>
+    <body class="{{ block "body-class" . }}{{ end }}">
       <div id="background"></div>
       <main id="content">
         {{ block "content" . }}{{ end }}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/google/uuid"
@@ -52,6 +54,34 @@ type webImportExistingPlayerServer struct {
 	SetSkinURL              string
 	RequireSkinVerification bool
 	RequireInvite           bool
+}
+
+type webBan struct {
+	Ban
+	IdentityName  *string
+	DisplayTarget string `gorm:"-"`
+	TargetURL     string `gorm:"-"`
+	ReasonLabel   string `gorm:"-"`
+}
+
+func (b webBan) Editable() bool {
+	return b.Ban.Type == BanTypeUser || b.Ban.Type == BanTypePlayer
+}
+
+type banReasonFieldsContext struct {
+	T             func(string, ...any) string
+	MojangReasons []MojangBanReason
+	Report        bool
+}
+
+func banReasonFields(t func(string, ...any) string, report bool) banReasonFieldsContext {
+	return banReasonFieldsContext{T: t, MojangReasons: MojangBanReasons, Report: report}
+}
+
+type bansContext struct {
+	baseContext
+	User *User
+	Bans []webBan
 }
 
 // buildWebImportExistingPlayerServers builds the list of fallback servers that allow
@@ -127,18 +157,26 @@ func NewTemplate(app *App) *Template {
 		"complete-registration",
 		"challenge",
 		"admin",
+		"bans",
+		"reports",
+		"report",
 	}
 
 	funcMap := template.FuncMap{
-		"render":         RenderHTML,
-		"InviteURL":      app.InviteURL,
-		"IsDefaultAdmin": app.IsDefaultAdmin,
+		"render":            RenderHTML,
+		"InviteURL":         app.InviteURL,
+		"IsDefaultAdmin":    app.IsDefaultAdmin,
+		"BanReasonFields":   banReasonFields,
+		"BanDurations":      func() []banDuration { return banDurations },
+		"ReportReasonLabel": ReportReasonLabel,
+		"ReportStateLabel":  ReportStateLabel,
 	}
 
 	for _, name := range names {
 		tmpl := Unwrap(template.New("").Funcs(funcMap).ParseFiles(
 			path.Join(templateDir, "layout.tmpl"),
 			path.Join(templateDir, name+".tmpl"),
+			path.Join(templateDir, "ban-create.tmpl"),
 			path.Join(templateDir, "header.tmpl"),
 			path.Join(templateDir, "footer.tmpl"),
 		))
@@ -188,10 +226,10 @@ func (app *App) BrowserAuthentication() func(echo.HandlerFunc) echo.HandlerFunc 
 					}
 					return err
 				}
-				if user.IsLocked {
+				if user.IsDisabled {
 					app.setBrowserToken(c, "")
 					c.Set(CONTEXT_KEY_MAYBE_USER, mo.None[User]())
-					return NewWebError(returnURL, Tr("That account is locked."))
+					return NewWebError(returnURL, Tr("That account is disabled."))
 				}
 				c.Set(CONTEXT_KEY_MAYBE_USER, mo.Some(user))
 				return next(c)
@@ -301,6 +339,14 @@ func NewWebError(returnURL string, t Translatable) error {
 	}
 }
 
+func wrapWebError(returnURL string, err error) error {
+	var userError *UserError
+	if errors.As(err, &userError) {
+		return &WebError{ReturnURL: returnURL, Err: userError}
+	}
+	return err
+}
+
 func RenderHTML(templateString string, args ...any) (template.HTML, error) {
 	// If there are no args, skip parsing and return the "template" as-is
 	if len(args) == 0 {
@@ -327,6 +373,7 @@ type baseContext struct {
 	T              func(string, ...any) string
 	TN             func(string, string, int, ...any) string
 	URL            string
+	Route          string
 	SuccessMessage string
 	WarningMessage string
 	ErrorMessage   string
@@ -342,6 +389,7 @@ func (app *App) NewBaseContext(c *echo.Context) baseContext {
 		T:              T,
 		TN:             TN,
 		URL:            (*c).Request().URL.RequestURI(),
+		Route:          c.Path(),
 		SuccessMessage: app.lastSuccessMessage(c),
 		WarningMessage: app.lastWarningMessage(c),
 		ErrorMessage:   app.lastErrorMessage(c),
@@ -624,11 +672,7 @@ func FrontCompleteRegistration(app *App) func(c *echo.Context) error {
 
 		provider, _, userInfo, _, err := app.getOIDCData(c)
 		if err != nil {
-			var userError *UserError
-			if errors.As(err, &userError) {
-				return &WebError{ReturnURL: returnURL, Err: userError}
-			}
-			return err
+			return wrapWebError(returnURL, err)
 		}
 
 		preferredPlayerName := app.getPreferredPlayerName(userInfo).OrElse("")
@@ -773,20 +817,12 @@ func (app *App) oidcLink(c *echo.Context, oidcProvider *OIDCProvider, tokens *oi
 
 	_, claims, err := app.ValidateIDToken(tokens.IDToken, state.Nonce)
 	if err != nil {
-		var userError *UserError
-		if errors.As(err, &userError) {
-			return &WebError{ReturnURL: returnURL, Err: userError}
-		}
-		return err
+		return wrapWebError(returnURL, err)
 	}
 
 	_, err = app.CreateOIDCIdentity(&user, user.UUID, claims.Issuer, claims.Subject)
 	if err != nil {
-		var userError *UserError
-		if errors.As(err, &userError) {
-			return &WebError{ReturnURL: returnURL, Err: userError}
-		}
-		return err
+		return wrapWebError(returnURL, err)
 	}
 
 	app.setSuccessMessage(c, Tr("Successfully linked your %s account.", oidcProvider.Config.Name))
@@ -825,8 +861,8 @@ func (app *App) oidcSignIn(c *echo.Context, _ *OIDCProvider, tokens *oidc.Tokens
 		// User already exists, log in
 		user := oidcIdentity.User
 
-		if user.IsLocked {
-			return NewWebError(failureURL, Tr("Account is locked."))
+		if user.IsDisabled {
+			return NewWebError(failureURL, Tr("Account is disabled."))
 		}
 
 		browserToken, err := RandomHex(32)
@@ -987,6 +1023,222 @@ func FrontAdmin(app *App) func(c *echo.Context) error {
 	}
 }
 
+// GET /web/admin/bans
+func FrontBans(app *App) func(c *echo.Context) error {
+	return func(c *echo.Context) error {
+		user := c.Get(CONTEXT_KEY_USER).(*User)
+		query, err := app.activeBansQuery("")
+		if err != nil {
+			return err
+		}
+		var items []webBan
+		if err := query.Select("bans.*, COALESCE(users.username, players.name) AS identity_name").
+			Joins("LEFT JOIN users ON bans.ban_type = ? AND users.uuid = bans.target", BanTypeUser).
+			Joins("LEFT JOIN players ON bans.ban_type = ? AND players.uuid = bans.target", BanTypePlayer).
+			Scan(&items).Error; err != nil {
+			return err
+		}
+		for i := range items {
+			item := &items[i]
+			item.DisplayTarget = orElse(item.IdentityName, item.Target)
+			if item.IdentityName != nil {
+				page := "user"
+				if item.Type == BanTypePlayer {
+					page = "player"
+				}
+				item.TargetURL = app.FrontEndURL + "/web/" + page + "/" + item.Target
+			}
+			if item.ReasonID.Valid {
+				label, known := MojangBanReasonLabel(int(item.ReasonID.Int64))
+				if !known {
+					label = Tr("Custom reason").MsgID
+				}
+				item.ReasonLabel = label
+			}
+		}
+		return c.Render(http.StatusOK, "bans", bansContext{baseContext: app.NewBaseContext(c), User: user, Bans: items})
+	}
+}
+
+func webBanReason(c *echo.Context) (*int, *string, error) {
+	reasonChoice := c.FormValue("reasonChoice")
+	message := c.FormValue("reasonMessage")
+	if reasonChoice == "custom" {
+		customID := strings.TrimSpace(c.FormValue("customReasonId"))
+		if customID == "" {
+			return nil, &message, nil
+		}
+		id, err := strconv.Atoi(customID)
+		if err != nil {
+			return nil, nil, NewUserError(Tr("Custom reason ID must be an integer."))
+		}
+		return &id, &message, nil
+	}
+	id, err := strconv.Atoi(reasonChoice)
+	if err != nil {
+		return nil, nil, NewUserError(Tr("Select a ban reason."))
+	}
+	return &id, nilIfEmpty(message), nil
+}
+
+type banDuration struct {
+	Value string
+	Label string
+	Span  time.Duration
+}
+
+var banDurations = []banDuration{
+	{"1h", Tr("1 hour").MsgID, time.Hour},
+	{"6h", Tr("6 hours").MsgID, 6 * time.Hour},
+	{"1d", Tr("1 day").MsgID, 24 * time.Hour},
+	{"3d", Tr("3 days").MsgID, 3 * 24 * time.Hour},
+	{"1w", Tr("1 week").MsgID, 7 * 24 * time.Hour},
+	{"2w", Tr("2 weeks").MsgID, 14 * 24 * time.Hour},
+	{"1mo", Tr("1 month").MsgID, 30 * 24 * time.Hour},
+	{"3mo", Tr("3 months").MsgID, 90 * 24 * time.Hour},
+	{"6mo", Tr("6 months").MsgID, 180 * 24 * time.Hour},
+	{"1y", Tr("1 year").MsgID, 365 * 24 * time.Hour},
+}
+
+func webBanExpiration(c *echo.Context, allowKeep bool) (*sql.NullTime, error) {
+	duration := c.FormValue("duration")
+	if allowKeep && (duration == "" || duration == "keep") {
+		return nil, nil
+	}
+	if duration == "permanent" {
+		return &sql.NullTime{}, nil
+	}
+	for _, option := range banDurations {
+		if duration == option.Value {
+			return &sql.NullTime{Time: time.Now().Add(option.Span), Valid: true}, nil
+		}
+	}
+	if duration == "custom" {
+		expiresAt, err := time.ParseInLocation("2006-01-02T15:04", c.FormValue("durationCustom"), time.Local)
+		if err != nil || !expiresAt.After(time.Now()) {
+			return nil, NewBadRequestUserError(Tr("The custom expiration must be a future date and time."))
+		}
+		return &sql.NullTime{Time: expiresAt, Valid: true}, nil
+	}
+	return nil, NewBadRequestUserError(Tr("Invalid ban duration."))
+}
+
+func webNewBanExpiration(c *echo.Context) (*time.Time, error) {
+	expiration, err := webBanExpiration(c, false)
+	if err != nil || !expiration.Valid {
+		return nil, err
+	}
+	return &expiration.Time, nil
+}
+
+func webIdentityBanType(app *App, target string) (BanType, string, error) {
+	targetUUID, err := ParseUUID(target)
+	if err != nil {
+		return "", "", NewBadRequestUserError(Tr("Invalid ban target UUID."))
+	}
+	var userExists, playerExists bool
+	if err := app.DB.Raw("SELECT EXISTS(SELECT 1 FROM users WHERE uuid = ?), EXISTS(SELECT 1 FROM players WHERE uuid = ?)", targetUUID, targetUUID).
+		Row().Scan(&userExists, &playerExists); err != nil {
+		return "", "", err
+	}
+	switch {
+	case userExists && playerExists:
+		return "", "", NewBadRequestUserError(Tr("That UUID belongs to both a user and a player."))
+	case userExists:
+		return BanTypeUser, targetUUID, nil
+	case playerExists:
+		return BanTypePlayer, targetUUID, nil
+	default:
+		return "", "", NewBadRequestUserError(Tr("No local user or player has that UUID."))
+	}
+}
+
+// POST /web/admin/bans/create
+func FrontCreateBan(app *App) func(c *echo.Context) error {
+	return func(c *echo.Context) error {
+		returnURL := getReturnURL(app, c)
+		category := strings.ToUpper(c.FormValue("category"))
+		target := c.FormValue("target")
+
+		var banType BanType
+		var reasonID *int
+		var reasonMessage *string
+		var expiresAt *time.Time
+
+		switch category {
+		case "IDENTITY":
+			var err error
+			banType, target, err = webIdentityBanType(app, target)
+			if err != nil {
+				return wrapWebError(returnURL, err)
+			}
+			reasonID, reasonMessage, err = webBanReason(c)
+			if err != nil {
+				return wrapWebError(returnURL, err)
+			}
+			expiresAt, err = webNewBanExpiration(c)
+			if err != nil {
+				return wrapWebError(returnURL, err)
+			}
+		case string(BanTypeName), string(BanTypeSkin), string(BanTypeCape):
+			banType = BanType(category)
+		default:
+			return NewWebError(returnURL, Tr("Invalid ban category."))
+		}
+
+		if _, err := app.CreateBan(banType, target, reasonID, reasonMessage, expiresAt); err != nil {
+			return wrapWebError(returnURL, err)
+		}
+
+		app.setSuccessMessage(c, Tr("Ban created."))
+		return c.Redirect(http.StatusSeeOther, returnURL)
+	}
+}
+
+// POST /web/admin/bans/update
+func FrontUpdateBan(app *App) func(c *echo.Context) error {
+	return func(c *echo.Context) error {
+		returnURL := getReturnURL(app, c)
+		ban, err := app.findBanByID(c.FormValue("banId"))
+		if err != nil {
+			return wrapWebError(returnURL, err)
+		}
+
+		var reasonMessage *string
+		var expiresAt *sql.NullTime
+		if ban.Type == BanTypeUser || ban.Type == BanTypePlayer {
+			message := c.FormValue("reasonMessage")
+			reasonMessage = &message
+			expiresAt, err = webBanExpiration(c, true)
+			if err != nil {
+				return wrapWebError(returnURL, err)
+			}
+		}
+		if _, err := app.UpdateBan(ban, nil, reasonMessage, expiresAt); err != nil {
+			return wrapWebError(returnURL, err)
+		}
+
+		app.setSuccessMessage(c, Tr("Ban updated."))
+		return c.Redirect(http.StatusSeeOther, returnURL)
+	}
+}
+
+// POST /web/admin/bans/delete
+func FrontDeleteBan(app *App) func(c *echo.Context) error {
+	return func(c *echo.Context) error {
+		returnURL := getReturnURL(app, c)
+		ban, err := app.findBanByID(c.FormValue("banId"))
+		if err != nil {
+			return wrapWebError(returnURL, err)
+		}
+		if err := app.DB.Delete(ban).Error; err != nil {
+			return err
+		}
+		app.setSuccessMessage(c, Tr("Ban removed."))
+		return c.Redirect(http.StatusSeeOther, returnURL)
+	}
+}
+
 // POST /web/admin/delete-invite
 func FrontDeleteInvite(app *App) func(c *echo.Context) error {
 	returnURL := Unwrap(url.JoinPath(app.FrontEndURL, "web/admin"))
@@ -1020,16 +1272,23 @@ func FrontUpdateUsers(app *App) func(c *echo.Context) error {
 		tx := app.DB.Begin()
 		defer tx.Rollback()
 
-		anyUnlockedAdmins := false
+		anyEnabledAdmins := false
 		for _, targetUser := range users {
 			shouldBeAdmin := c.FormValue("admin-"+targetUser.UUID) == "on"
 			if app.IsDefaultAdmin(&targetUser) {
 				shouldBeAdmin = true
 			}
 
-			shouldBeLocked := c.FormValue("locked-"+targetUser.UUID) == "on"
-			if shouldBeAdmin && !shouldBeLocked {
-				anyUnlockedAdmins = true
+			shouldBeDisabled := c.FormValue("disabled-"+targetUser.UUID) == "on"
+			if shouldBeAdmin && !shouldBeDisabled {
+				anyEnabledAdmins = true
+			}
+			chatMode := targetUser.ChatMode
+			if submittedChatMode := c.FormValue("chat-mode-" + targetUser.UUID); submittedChatMode != "" {
+				chatMode = ChatMode(submittedChatMode)
+			}
+			if !IsValidChatMode(chatMode) {
+				return NewWebError(returnURL, Tr("Invalid chat mode."))
 			}
 
 			maxPlayerCountString := c.FormValue("max-player-count-" + targetUser.UUID)
@@ -1044,31 +1303,28 @@ func FrontUpdateUsers(app *App) func(c *echo.Context) error {
 				}
 			}
 
-			if targetUser.IsAdmin != shouldBeAdmin || targetUser.IsLocked != shouldBeLocked || targetUser.MaxPlayerCount != maxPlayerCount {
+			if targetUser.IsAdmin != shouldBeAdmin || targetUser.IsDisabled != shouldBeDisabled || targetUser.ChatMode != chatMode || targetUser.MaxPlayerCount != maxPlayerCount {
 				_, err := app.UpdateUser(
 					tx,
 					user,       // caller
 					targetUser, // user
 					nil,
-					&shouldBeAdmin,  // isAdmin
-					&shouldBeLocked, // isLocked
+					&shouldBeAdmin,    // isAdmin
+					&shouldBeDisabled, // isDisabled
+					&chatMode,
 					false,
 					false,
 					nil,
 					&maxPlayerCount,
 				)
 				if err != nil {
-					var userError *UserError
-					if errors.As(err, &userError) {
-						return &WebError{ReturnURL: returnURL, Err: userError}
-					}
-					return err
+					return wrapWebError(returnURL, err)
 				}
 			}
 		}
 
-		if !anyUnlockedAdmins {
-			return NewWebError(returnURL, Tr("There must be at least one unlocked admin account."))
+		if !anyEnabledAdmins {
+			return NewWebError(returnURL, Tr("There must be at least one enabled admin account."))
 		}
 
 		err := tx.Commit().Error
@@ -1088,11 +1344,7 @@ func FrontNewInvite(app *App) func(c *echo.Context) error {
 
 		_, err := app.CreateInvite()
 		if err != nil {
-			var userError *UserError
-			if errors.As(err, &userError) {
-				return &WebError{ReturnURL: returnURL, Err: userError}
-			}
-			return err
+			return wrapWebError(returnURL, err)
 		}
 
 		return c.Redirect(http.StatusSeeOther, returnURL)
@@ -1119,6 +1371,8 @@ func FrontUser(app *App) func(c *echo.Context) error {
 		LinkedOIDCProviderNames []string
 		UnlinkedOIDCProviders   []webOIDCProvider
 		WebImportPlayerServers  []webImportExistingPlayerServer
+		TargetUserBanActive     bool
+		PlayerBanActive         map[string]bool
 	}
 
 	return func(c *echo.Context) error {
@@ -1182,6 +1436,22 @@ func FrontUser(app *App) func(c *echo.Context) error {
 		}
 
 		webImportPlayerServers := app.buildWebImportPlayerServers(app.Config.ImportExistingPlayer)
+		targetUserBanActive := false
+		playerBanActive := make(map[string]bool, len(targetUser.Players))
+		if user.IsAdmin {
+			userBan, err := app.ActiveBan(BanTypeUser, targetUser.UUID)
+			if err != nil {
+				return err
+			}
+			targetUserBanActive = userBan != nil
+			for _, player := range targetUser.Players {
+				playerBan, err := app.ActiveBan(BanTypePlayer, player.UUID)
+				if err != nil {
+					return err
+				}
+				playerBanActive[player.UUID] = playerBan != nil
+			}
+		}
 
 		return c.Render(http.StatusOK, "user", userContext{
 			baseContext:             app.NewBaseContext(c),
@@ -1193,6 +1463,8 @@ func FrontUser(app *App) func(c *echo.Context) error {
 			UnlinkedOIDCProviders:   unlinkedOIDCProviders,
 			MaxPlayerCount:          maxPlayerCount,
 			WebImportPlayerServers:  webImportPlayerServers,
+			TargetUserBanActive:     targetUserBanActive,
+			PlayerBanActive:         playerBanActive,
 		})
 	}
 }
@@ -1444,15 +1716,17 @@ func FrontPlayerPreviewCSS(app *App) func(c *echo.Context) error {
 func FrontPlayer(app *App) func(c *echo.Context) error {
 	type playerContext struct {
 		baseContext
-		User         *User
-		PlayerUser   *User
-		Player       *Player
-		PlayerID     string
-		SkinURL      *string
-		CapeURL      *string
-		Preview      PlayerPreviewLinks
-		AdminView    bool
-		ForwardSkins bool
+		User            *User
+		PlayerUser      *User
+		Player          *Player
+		PlayerID        string
+		SkinURL         *string
+		CapeURL         *string
+		Preview         PlayerPreviewLinks
+		AdminView       bool
+		ForwardSkins    bool
+		PlayerBanActive bool
+		NameBanActive   bool
 	}
 
 	return func(c *echo.Context) error {
@@ -1504,17 +1778,34 @@ func FrontPlayer(app *App) func(c *echo.Context) error {
 			}
 		}
 
+		playerBanActive := false
+		nameBanActive := false
+		if user.IsAdmin {
+			playerBan, err := app.ActiveBan(BanTypePlayer, player.UUID)
+			if err != nil {
+				return err
+			}
+			playerBanActive = playerBan != nil
+			nameBan, err := app.ActiveBan(BanTypeName, player.Name)
+			if err != nil {
+				return err
+			}
+			nameBanActive = nameBan != nil
+		}
+
 		return c.Render(http.StatusOK, "player", playerContext{
-			baseContext:  app.NewBaseContext(c),
-			User:         user,
-			PlayerUser:   &playerUser,
-			Player:       &player,
-			PlayerID:     id,
-			SkinURL:      skinURL,
-			CapeURL:      capeURL,
-			Preview:      preview,
-			AdminView:    adminView,
-			ForwardSkins: forwardSkins,
+			baseContext:     app.NewBaseContext(c),
+			User:            user,
+			PlayerUser:      &playerUser,
+			Player:          &player,
+			PlayerID:        id,
+			SkinURL:         skinURL,
+			CapeURL:         capeURL,
+			Preview:         preview,
+			AdminView:       adminView,
+			ForwardSkins:    forwardSkins,
+			PlayerBanActive: playerBanActive,
+			NameBanActive:   nameBanActive,
 		})
 	}
 }
@@ -1584,18 +1875,15 @@ func FrontUpdateUser(app *App) func(c *echo.Context) error {
 			*targetUser, // user
 			password,
 			nil, // isAdmin
-			nil, // isLocked
+			nil, // isDisabled
+			nil, // chatMode
 			resetAPIToken,
 			resetMinecraftToken,
 			preferredLanguage,
 			maybeMaxPlayerCount.ToPointer(),
 		)
 		if err != nil {
-			var userError *UserError
-			if errors.As(err, &userError) {
-				return &WebError{ReturnURL: returnURL, Err: userError}
-			}
-			return err
+			return wrapWebError(returnURL, err)
 		}
 
 		app.setSuccessMessage(c, Tr("Changes saved."))
@@ -1667,11 +1955,7 @@ func FrontUpdatePlayer(app *App) func(c *echo.Context) error {
 			deleteCape,
 		)
 		if err != nil {
-			var userError *UserError
-			if errors.As(err, &userError) {
-				return &WebError{ReturnURL: returnURL, Err: userError}
-			}
-			return err
+			return wrapWebError(returnURL, err)
 		}
 
 		app.setSuccessMessage(c, Tr("Changes saved."))
@@ -1737,11 +2021,7 @@ func frontChallenge(app *App, action string) func(c *echo.Context) error {
 			if useIDToken {
 				provider, _, userInfo, _, err := app.getOIDCData(c)
 				if err != nil {
-					var userError *UserError
-					if errors.As(err, &userError) {
-						return &WebError{ReturnURL: returnURL, Err: userError}
-					}
-					return err
+					return wrapWebError(returnURL, err)
 				}
 
 				if provider.Config.AllowChoosingPlayerName {
@@ -1857,11 +2137,7 @@ func FrontCreatePlayer(app *App) func(c *echo.Context) error {
 			nil, // capeURL
 		)
 		if err != nil {
-			var userError *UserError
-			if errors.As(err, &userError) {
-				return &WebError{ReturnURL: failureURL, Err: userError}
-			}
-			return err
+			return wrapWebError(failureURL, err)
 		}
 
 		returnURL, err := url.JoinPath(app.FrontEndURL, "web/player", player.UUID)
@@ -1906,11 +2182,7 @@ func FrontRegister(app *App) func(c *echo.Context) error {
 		if useIDToken {
 			provider, _, userInfo, claims, err := app.getOIDCData(c)
 			if err != nil {
-				var userError *UserError
-				if errors.As(err, &userError) {
-					return &WebError{ReturnURL: failureURL, Err: userError}
-				}
-				return err
+				return wrapWebError(failureURL, err)
 			}
 			if userInfo.Email == "" {
 				return NewWebError(failureURL, Tr("That %s account does not have an email address.", provider.Config.Name))
@@ -1943,7 +2215,8 @@ func FrontRegister(app *App) func(c *echo.Context) error {
 			password.ToPointer(),
 			PotentiallyInsecure[[]OIDCIdentitySpec]{Value: oidcIdentitySpecs},
 			false, // isAdmin
-			false, // isLocked
+			false, // isDisabled
+			nil,   // chatMode
 			inviteCode,
 			nil, // preferredLanguage
 			&playerName,
@@ -1963,11 +2236,7 @@ func FrontRegister(app *App) func(c *echo.Context) error {
 				return &WebError{ReturnURL: noInviteFailureURL, Err: err.(*UserError)}
 			}
 
-			var userError *UserError
-			if errors.As(err, &userError) {
-				return &WebError{ReturnURL: failureURL, Err: userError}
-			}
-			return err
+			return wrapWebError(failureURL, err)
 		}
 
 		browserToken, err := RandomHex(32)
@@ -2024,11 +2293,7 @@ func (app *App) FrontOIDCMigrate() func(c *echo.Context) error {
 
 		oidcProvider, _, _, claims, err := app.getOIDCData(c)
 		if err != nil {
-			var userError *UserError
-			if errors.As(err, &userError) {
-				return &WebError{ReturnURL: failureURL, Err: userError}
-			}
-			return err
+			return wrapWebError(failureURL, err)
 		}
 
 		user, err := app.AuthenticateUserForMigration(username, password)
@@ -2044,11 +2309,7 @@ func (app *App) FrontOIDCMigrate() func(c *echo.Context) error {
 
 		_, err = app.CreateOIDCIdentity(&user, user.UUID, claims.Issuer, claims.Subject)
 		if err != nil {
-			var userError *UserError
-			if errors.As(err, &userError) {
-				return &WebError{ReturnURL: failureURL, Err: userError}
-			}
-			return err
+			return wrapWebError(failureURL, err)
 		}
 
 		browserToken, err := RandomHex(32)
@@ -2171,11 +2432,7 @@ func FrontDeletePlayer(app *App) func(c *echo.Context) error {
 
 		err := app.DeletePlayer(user, &player)
 		if err != nil {
-			var userError *UserError
-			if errors.As(err, &userError) {
-				return &WebError{ReturnURL: returnURL, Err: userError}
-			}
-			return err
+			return wrapWebError(returnURL, err)
 		}
 
 		app.setSuccessMessage(c, Tr("Player “%s” deleted", player.Name))

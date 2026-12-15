@@ -1,16 +1,16 @@
 {{ template "layout" . }}
+{{ define "body-class" }}moderation-page{{ end }}
 
 {{ define "title" }}{{ call .T "Admin" }}{{ end }}
 
 {{ define "content" }}
   {{ template "header" . }}
 
+  {{ template "admin-nav" . }}
 
-  <h4>{{ call .T "Pending Invites" }}</h4>
-
-  <div style="text-align: right">
+  <div class="section-heading">
+    <h4 id="pending-invites">{{ call .T "Pending Invites" }}</h4>
     <form
-      style="all: unset !important"
       action="{{ .App.FrontEndURL }}/web/admin/new-invite"
       method="post"
     >
@@ -19,12 +19,13 @@
     </form>
   </div>
   {{ if .Invites }}
+    <div class="moderation-table" role="region" aria-labelledby="pending-invites" tabindex="0">
     <table>
       <thead>
         <tr>
-          <td style="width: 50%">{{ call .T "Link" }}</td>
-          <td>{{ call .T "Date Generated" }}</td>
-          <td></td>
+          <th scope="col" style="width: 50%">{{ call .T "Link" }}</th>
+          <th scope="col">{{ call .T "Date Generated" }}</th>
+          <th scope="col">{{ call .T "Actions" }}</th>
         </tr>
       </thead>
       <tbody>
@@ -57,11 +58,12 @@
         {{ end }}
       </tbody>
     </table>
+    </div>
   {{ else }}
-    {{ call .T "No invites to show." }}
+    <p>{{ call .T "No invites to show." }}</p>
   {{ end }}
 
-  <h4>{{ call .T "All Users" }}</h4>
+  <h4 id="all-users">{{ call .T "All Users" }}</h4>
 
   <div style="display: none">
     {{ range $user := .Users }}
@@ -86,36 +88,40 @@
   </div>
 
   <form action="{{ .App.FrontEndURL }}/web/admin/update-users" method="post">
+    <div class="moderation-table admin-users-table" role="region" aria-labelledby="all-users" tabindex="0">
     <table>
       <thead>
         <tr>
-          <td colspan="2">{{ call .T "User" }}</td>
-          <td>{{ call .T "Players" }}</td>
-          <td>{{ call .T "Max # players*" }}</td>
-          <td>{{ call .T "Admin" }}</td>
-          <td>{{ call .T "Locked" }}</td>
-          <td>{{ call .T "Delete Account" }}</td>
+          <th scope="col">{{ call .T "User" }}</th>
+          <th scope="col">{{ call .T "Players" }}</th>
+          <th scope="col" id="user-max-players">{{ call .T "Max # players*" }}</th>
+          <th scope="col" id="user-admin">{{ call .T "Admin role" }}</th>
+          <th scope="col" id="user-chat">{{ call .T "Chat" }}</th>
+          <th scope="col" id="user-disabled">{{ call .T "Account disabled" }}</th>
+          <th scope="col">{{ call .T "Delete Account" }}</th>
         </tr>
       </thead>
       <tbody>
         {{ range $user := .Users }}
           <tr>
-            <td style="width: 30px">
+            <th scope="row">
+              <div class="admin-user-name">
               <div
                 class="list-profile-picture"
+                aria-hidden="true"
                 style="--list-profile-picture-image: url({{ $.App.FrontEndURL }}/web/texture/user/{{ $user.UUID }}/skin);"
               >
                 <div class="list-profile-picture-back"></div>
                 <div class="list-profile-picture-body"></div>
                 <div class="list-profile-picture-front"></div>
               </div>
-            </td>
-            <td>
               <a
+                id="admin-user-{{ $user.UUID }}"
                 href="{{ $.App.FrontEndURL }}/web/user/{{ $user.UUID }}"
                 >{{ $user.Username }}</a
               >
-            </td>
+              </div>
+            </th>
             <td>
               {{ if eq (len $user.Players) 1 }}
                 {{ with $player := index $user.Players 0 }}
@@ -129,17 +135,21 @@
               <input
                 name="max-player-count-{{ $user.UUID }}"
                 type="number"
+                aria-labelledby="user-max-players admin-user-{{ $user.UUID }}"
+                aria-describedby="user-max-players-help"
                 {{ if $user.IsAdmin }}
                   title="{{ call $.T "Admins can always create unlimited players" }}"
                   disabled
                 {{ end }}
                 value="{{ if or $user.IsAdmin (eq $user.MaxPlayerCount $.App.Constants.MaxPlayerCountUnlimited) }}-1{{ else if eq $user.MaxPlayerCount $.App.Constants.MaxPlayerCountUseDefault}}{{ else }}{{ $user.MaxPlayerCount }}{{ end }}"
                 placeholder="{{ $.App.Config.DefaultMaxPlayerCount }}"
-                min="-1">
-              </input>
+                min="-1"
+              />
+            </td>
             <td>
               <input
                 name="admin-{{ $user.UUID }}"
+                aria-labelledby="user-admin admin-user-{{ $user.UUID }}"
                 title="{{ if IsDefaultAdmin $user }}{{ call $.T "To demote a default admin, edit the %s configuration." $.App.Config.ApplicationName }}{{ else }}{{ call $.T "Admin?" }}{{ end }}"
                 type="checkbox"
                 {{ if $user.IsAdmin }}
@@ -151,11 +161,18 @@
               />
             </td>
             <td>
+              <select name="chat-mode-{{ $user.UUID }}" aria-labelledby="user-chat admin-user-{{ $user.UUID }}" title="{{ call $.T "Online chat" }}">
+                <option value="ENABLED" {{ if eq $user.ChatMode "ENABLED" }}selected{{ end }}>{{ call $.T "Yes" }}</option>
+                <option value="DISABLED" {{ if eq $user.ChatMode "DISABLED" }}selected{{ end }}>{{ call $.T "No" }}</option>
+              </select>
+            </td>
+            <td>
               <input
-                name="locked-{{ $user.UUID }}"
-                title="{{ call $.T "Locked?" }}"
+                name="disabled-{{ $user.UUID }}"
+                aria-labelledby="user-disabled admin-user-{{ $user.UUID }}"
+                title="{{ call $.T "Disabled?" }}"
                 type="checkbox"
-                {{ if $user.IsLocked }}
+                {{ if $user.IsDisabled }}
                   checked
                 {{ end }}
               />
@@ -171,7 +188,8 @@
         {{ end }}
       </tbody>
     </table>
-    <p><small>{{ call .T "*Specify -1 to allow an unlimited number of players. Leave blank to use the default max number, which is %d." $.App.Config.DefaultMaxPlayerCount }}</small></p>
+    </div>
+    <p id="user-max-players-help"><small>{{ call .T "*Specify -1 to allow an unlimited number of players. Leave blank to use the default max number, which is %d." $.App.Config.DefaultMaxPlayerCount }}</small></p>
     <p style="text-align: center">
       <input hidden name="returnUrl" value="{{ $.URL }}" />
       <input type="submit" value="{{ call .T "Save changes" }}" />

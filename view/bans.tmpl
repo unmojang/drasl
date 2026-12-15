@@ -1,0 +1,97 @@
+{{ template "layout" . }}
+
+{{ define "title" }}{{ call .T "Bans" }}{{ end }}
+{{ define "body-class" }}moderation-page{{ end }}
+
+{{ define "content" }}
+  {{ template "header" . }}
+
+  {{ template "admin-nav" . }}
+
+  <div class="section-heading moderation-heading">
+    <h1>{{ call .T "Bans" }}</h1>
+    <button class="moderation-primary" type="button" onclick="openBanDialog()">{{ call .T "Create ban" }}</button>
+  </div>
+
+  {{ if .Bans }}
+    <div class="moderation-table" role="region" aria-label="{{ call .T "Bans" }}" tabindex="0">
+      <table aria-label="{{ call .T "Bans" }}">
+        <thead><tr>
+          <th scope="col">{{ call .T "Target" }}</th><th scope="col">{{ call .T "Reason" }}</th>
+          <th scope="col">{{ call .T "Expires" }}</th><th scope="col">{{ call .T "Actions" }}</th>
+        </tr></thead>
+        <tbody>
+          {{ range .Bans }}
+            <tr>
+              <th scope="row">
+                <small>
+                  {{ if eq .Ban.Type "USER" }}{{ call $.T "User" }}
+                  {{ else if eq .Ban.Type "PLAYER" }}{{ call $.T "Player" }}
+                  {{ else if eq .Ban.Type "SKIN" }}{{ call $.T "Skin" }}
+                  {{ else if eq .Ban.Type "CAPE" }}{{ call $.T "Cape" }}
+                  {{ else }}{{ call $.T "Name" }}{{ end }}
+                </small>
+                {{ if .TargetURL }}<a href="{{ .TargetURL }}">{{ .DisplayTarget }}</a>
+                {{ else if eq .Ban.Type "SKIN" "CAPE" }}<code>{{ .DisplayTarget }}</code>
+                {{ else }}{{ .DisplayTarget }}{{ end }}
+              </th>
+              <td>{{ if .ReasonLabel }}{{ call $.T .ReasonLabel }}{{ else }}—{{ end }}
+                {{ if .Ban.ReasonMessage.Valid }}<small class="moderation-note">{{ .Ban.ReasonMessage.String }}</small>{{ end }}
+              </td>
+              <td>{{ if .Ban.ExpiresAt.Valid }}{{ .Ban.ExpiresAt.Time.Format "2006-01-02 15:04 MST" }}{{ else }}{{ call $.T "Permanent" }}{{ end }}</td>
+              <td><div class="dialog-actions">
+                {{ if .Editable }}
+                  <button type="button" data-id="{{ .Ban.ID }}" data-target="{{ .DisplayTarget }}"
+                    data-message="{{ if .Ban.ReasonMessage.Valid }}{{ .Ban.ReasonMessage.String }}{{ end }}"
+                    onclick="openEditBan(this)">{{ call $.T "Edit" }}</button>
+                {{ end }}
+                <form action="{{ $.App.FrontEndURL }}/web/admin/bans/delete" method="post" onsubmit="return confirm('{{ call $.T "Remove this ban?" }}');">
+                  <input type="hidden" name="banId" value="{{ .Ban.ID }}" />
+                  <input type="hidden" name="returnUrl" value="{{ $.URL }}" />
+                  <button class="moderation-danger" type="submit">{{ call $.T "Unban" }}</button>
+                </form>
+              </div></td>
+            </tr>
+          {{ end }}
+        </tbody>
+      </table>
+    </div>
+    <dialog id="edit-ban-dialog" class="moderation-dialog" aria-labelledby="edit-ban-title">
+      <form class="moderation-form" action="{{ .App.FrontEndURL }}/web/admin/bans/update" method="post" data-ban-form>
+        <header><h2 id="edit-ban-title">{{ call .T "Edit ban" }}</h2><p id="edit-ban-target"></p></header>
+        <label>{{ call .T "Reason message" }}<textarea name="reasonMessage" maxlength="512"></textarea></label>
+        <label>{{ call .T "Duration" }}
+          <select name="duration">
+            <option value="keep">{{ call .T "Keep current expiration" }}</option>
+            {{ template "ban-duration-options" . }}
+          </select>
+        </label>
+        <label hidden>{{ call .T "Custom date" }}<input name="durationCustom" type="datetime-local" /></label>
+        <input type="hidden" name="banId" />
+        <input type="hidden" name="returnUrl" value="{{ .URL }}" />
+        <div class="dialog-actions">
+          <button type="button" onclick="this.closest('dialog').close()">{{ call .T "Cancel" }}</button>
+          <button class="moderation-primary" type="submit">{{ call .T "Save changes" }}</button>
+        </div>
+      </form>
+    </dialog>
+  {{ else }}
+    <p class="moderation-empty">{{ call .T "No active bans." }}</p>
+  {{ end }}
+
+  {{ template "ban-create-dialog" . }}
+  <script>
+    function openEditBan(button) {
+      const dialog = document.getElementById("edit-ban-dialog");
+      const form = dialog.querySelector("form");
+      form.reset();
+      form.elements.banId.value = button.dataset.id;
+      form.elements.reasonMessage.value = button.dataset.message;
+      document.getElementById("edit-ban-target").textContent = button.dataset.target;
+      updateBanFields(form);
+      dialog.showModal();
+    }
+  </script>
+
+  {{ template "footer" . }}
+{{ end }}

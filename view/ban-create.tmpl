@@ -1,0 +1,116 @@
+{{ define "ban-duration-options" }}
+  {{ range $option := BanDurations }}
+    <option value="{{ $option.Value }}">{{ call $.T $option.Label }}</option>
+  {{ end }}
+  <option value="custom">{{ call .T "Custom date" }}</option>
+  <option value="permanent">{{ call .T "Permanent" }}</option>
+{{ end }}
+
+{{ define "ban-reason-fields" }}
+    <label>{{ call .T "Reason" }}
+      <select name="reasonChoice">
+        {{ range $reason := .MojangReasons }}
+          <option value="{{ $reason.ID }}">{{ call $.T $reason.Label }}</option>
+        {{ end }}
+        <option value="custom">{{ call .T "Custom…" }}</option>
+      </select>
+    </label>
+    <label hidden>{{ call .T "Custom reason ID (optional)" }}
+      <input type="number" name="customReasonId" min="60" {{ if not .Report }}placeholder="{{ call .T "Generated automatically" }}"{{ end }} />
+    </label>
+    <label>{{ call .T "Reason message" }}
+      <textarea name="reasonMessage" maxlength="512" aria-describedby="ban-reason-help"></textarea>
+      <small id="ban-reason-help">{{ call .T "Optional for Mojang reasons; required for a custom reason." }}</small>
+    </label>
+    <label>{{ call .T "Duration" }}
+      <select name="duration">
+        {{ template "ban-duration-options" . }}
+      </select>
+    </label>
+    <label hidden>{{ call .T "Custom date" }}<input name="durationCustom" type="datetime-local" /></label>
+{{ end }}
+
+{{ define "ban-form-script" }}
+  <script>
+    function updateBanFields(form) {
+      const { reasonChoice, reasonMessage, customReasonId, duration, durationCustom } = form.elements;
+      if (reasonChoice) {
+        reasonMessage.required = reasonChoice.value === "custom";
+        customReasonId.parentElement.hidden = !reasonMessage.required;
+      }
+      durationCustom.required = duration.value === "custom";
+      durationCustom.parentElement.hidden = !durationCustom.required;
+    }
+    for (const form of document.querySelectorAll("[data-ban-form]")) {
+      form.addEventListener("change", () => updateBanFields(form));
+      updateBanFields(form);
+    }
+  </script>
+{{ end }}
+
+{{ define "ban-create-dialog" }}
+  <dialog id="create-ban-dialog" class="moderation-dialog" aria-labelledby="create-ban-title">
+    <form class="moderation-form" action="{{ .App.FrontEndURL }}/web/admin/bans/create" method="post" data-ban-form>
+      <h2 id="create-ban-title">{{ call .T "Create ban" }}</h2>
+      <label>{{ call .T "Category" }}
+        <select name="category">
+          <option value="IDENTITY" data-help="{{ call .T "Enter a local user or player UUID." }}">{{ call .T "User or player" }}</option>
+          <option value="SKIN" data-help="{{ call .T "Enter the skin SHA-256 hash." }}">{{ call .T "Skin" }}</option>
+          <option value="CAPE" data-help="{{ call .T "Enter the cape SHA-256 hash." }}">{{ call .T "Cape" }}</option>
+          <option value="NAME" data-help="{{ call .T "Enter the player name to ban." }}">{{ call .T "Name" }}</option>
+        </select>
+      </label>
+      <label>{{ call .T "Target" }}
+        <input type="text" class="long" required name="target" id="ban-target" aria-describedby="ban-target-help" />
+        <small id="ban-target-help"></small>
+      </label>
+      <fieldset id="identity-fields">
+        {{ template "ban-reason-fields" (BanReasonFields .T false) }}
+      </fieldset>
+      <input type="hidden" name="returnUrl" value="{{ .URL }}" />
+      <div class="dialog-actions">
+        <button type="button" onclick="this.closest('dialog').close()">{{ call .T "Cancel" }}</button>
+        <button class="moderation-primary" type="submit">{{ call .T "Create ban" }}</button>
+      </div>
+    </form>
+  </dialog>
+
+  {{ template "ban-form-script" . }}
+  <script>
+    const banDialog = document.getElementById("create-ban-dialog");
+    const banForm = banDialog.querySelector("form");
+    const { category: banCategory, target: banTarget } = banForm.elements;
+    const banTargetHelp = document.getElementById("ban-target-help");
+    const banIdentityFields = document.getElementById("identity-fields");
+
+    function updateBanCategory() {
+      const identity = banCategory.value === "IDENTITY";
+      banIdentityFields.hidden = !identity;
+      banIdentityFields.disabled = !identity;
+      banTargetHelp.textContent = banCategory.selectedOptions[0].dataset.help;
+    }
+
+    function openBanDialog(categoryValue, targetValue) {
+      banForm.reset();
+      const contextual = Boolean(categoryValue);
+      banCategory.parentElement.hidden = contextual;
+      banTarget.readOnly = contextual;
+      banTargetHelp.hidden = contextual;
+      if (contextual) {
+        banCategory.value = categoryValue;
+        banTarget.value = targetValue;
+      }
+      updateBanCategory();
+      updateBanFields(banForm);
+      banDialog.showModal();
+      if (!contextual) banTarget.focus();
+    }
+
+    function openBanDialogFromButton(button) {
+      openBanDialog(button.dataset.banCategory, button.dataset.banTarget);
+    }
+
+    banCategory.addEventListener("change", updateBanCategory);
+    updateBanCategory();
+  </script>
+{{ end }}
