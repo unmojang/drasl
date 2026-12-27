@@ -7,8 +7,12 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
 
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/labstack/echo/v5"
@@ -29,10 +33,124 @@ type authlibInjectorMeta struct {
 	FeatureNonEmailLogin    bool                 `json:"feature.non_email_login"`
 }
 
+type authlibInjectorRoutes map[string]string
+
+func (app *App) authlibInjectorRoutes() authlibInjectorRoutes {
+	scheme := Unwrap(url.Parse(app.AuthlibInjectorURL)).Scheme + ":"
+	destination := func(raw string) string {
+		return strings.TrimPrefix(raw, scheme)
+	}
+	// Preserve texture uploads and uploadableTextures on the injector aliases.
+	return authlibInjectorRoutes{
+		"api.mojang.com":                  destination(app.AuthlibInjectorURL) + "/api",
+		"authserver.mojang.com":           destination(app.AuthURL),
+		"sessionserver.mojang.com":        destination(app.AuthlibInjectorURL) + "/sessionserver",
+		"api.minecraftservices.com":       destination(app.ServicesURL),
+		"discovery.minecraftservices.com": destination(app.DiscoveryURL),
+	}
+}
+
+func (routes *authlibInjectorRoutes) UnmarshalJSON(data []byte) error {
+	*routes = nil
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil
+	}
+	*routes = make(authlibInjectorRoutes, len(entries))
+	for key, entry := range entries {
+		var destination string
+		normalized, ok := normalizeRouteKey(key)
+		if ok && json.Unmarshal(entry, &destination) == nil && validRouteDestination(destination) {
+			(*routes)[normalized] = destination
+		}
+	}
+	return nil
+}
+
+var routeHosts = mapset.NewSet(
+	"api.mojang.com", "authserver.mojang.com", "sessionserver.mojang.com",
+	"api.minecraftservices.com", "discovery.minecraftservices.com",
+	"signaling-afd.franchise.minecraft-services.net", "mcoapi.minecraft.net",
+	"pc.realms.minecraft.net", "www.minecraft.net",
+)
+
+var routeKey = regexp.MustCompile(`^(?:(https?|wss?)://)?([^:/]+)(?::([1-9][0-9]{0,4}))?$`)
+
+// normalizeRouteKey lowercases a key and adds the default port when only a scheme is given.
+func normalizeRouteKey(key string) (string, bool) {
+	key = strings.ToLower(key)
+	match := routeKey.FindStringSubmatch(key)
+	if match == nil || !routeHosts.Contains(match[2]) {
+		return "", false
+	}
+	scheme, port := match[1], match[3]
+	if port != "" {
+		if n, _ := strconv.Atoi(port); n > 65535 {
+			return "", false
+		}
+	} else if scheme != "" {
+		key += ":" + routeDefaultPort(scheme)
+	}
+	return key, true
+}
+
+func routeDefaultPort(scheme string) string {
+	if scheme == "http" || scheme == "ws" {
+		return "80"
+	}
+	return "443"
+}
+
+var routeHostname = regexp.MustCompile(`(?i)^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.?$`)
+
+func validRouteDestination(destination string) bool {
+	if strings.HasSuffix(destination, "/") || strings.ContainsAny(destination, "?#") {
+		return false
+	}
+	u, err := url.Parse(destination)
+	if err != nil || u.Hostname() == "" || u.User != nil || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	// url.Parse lowercases the scheme.
+	if u.String()[len(u.Scheme):] != destination[len(u.Scheme):] {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return false
+		}
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		return strings.Contains(u.Hostname(), ":") && net.ParseIP(u.Hostname()) != nil
+	}
+	return routeHostname.MatchString(u.Hostname())
+}
+
+// base resolves the route for https://host, preferring the most specific key.
+func (routes authlibInjectorRoutes) base(host, fallback string) string {
+	for _, key := range []string{"https://" + host + ":443", host + ":443", host} {
+		destination, ok := routes[key]
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(destination, "//") {
+			scheme, _, _ := strings.Cut(fallback, ":")
+			return scheme + ":" + destination
+		}
+		return destination
+	}
+	return fallback
+}
+
 type authlibInjectorResponse struct {
-	Meta               authlibInjectorMeta `json:"meta"`
-	SignaturePublickey string              `json:"signaturePublickey"`
-	SkinDomains        []string            `json:"skinDomains"`
+	ServerRoutes       authlibInjectorRoutes `json:"serverRoutes,omitempty"`
+	Meta               authlibInjectorMeta   `json:"meta"`
+	SignaturePublickey string                `json:"signaturePublickey"`
+	SkinDomains        []string              `json:"skinDomains"`
 }
 
 func authlibInjectorSerializeKey(key *rsa.PublicKey) (string, error) {
@@ -58,6 +176,7 @@ func AuthlibInjectorRoot(app *App) func(c *echo.Context) error {
 	Check(err)
 
 	responseBlob := Unwrap(json.Marshal(authlibInjectorResponse{
+		ServerRoutes: app.authlibInjectorRoutes(),
 		Meta: authlibInjectorMeta{
 			ImplementationName:    "Drasl",
 			ImplementationVersion: Constants.Version,

@@ -1471,37 +1471,40 @@ func NewFallbackAPIServer(config *FallbackAPIServerConfig) (FallbackAPIServer, e
 			skinDomains.Add(parsedURI.Host)
 		}
 	} else if authlibInjector, ok := config.URLs.Arg2(); ok {
-		aliLocation := authlibInjector.AuthlibInjectorURL
 		httpClient := MakeHTTPClient()
-		res, err := httpClient.Get(aliLocation)
+		res, err := httpClient.Get(authlibInjector.AuthlibInjectorURL)
 		if err != nil {
 			return FallbackAPIServer{}, err
 		}
 
-		if headerLocation := res.Header.Get("X-Authlib-Injector-API-Location"); headerLocation != "" && headerLocation != aliLocation {
-			aliLocation = headerLocation
-			res, err = httpClient.Get(aliLocation)
+		if header := res.Header.Get("X-Authlib-Injector-API-Location"); header != "" {
+			location, err := res.Request.URL.Parse(header)
 			if err != nil {
+				res.Body.Close()
 				return FallbackAPIServer{}, err
 			}
+			if location.String() != res.Request.URL.String() {
+				res.Body.Close()
+				res, err = httpClient.Get(location.String())
+				if err != nil {
+					return FallbackAPIServer{}, err
+				}
+			}
 		}
-
 		defer res.Body.Close()
-		buf := new(bytes.Buffer)
-		_, err = buf.ReadFrom(res.Body)
-		if err != nil {
-			return FallbackAPIServer{}, err
-		}
 
 		var aliResponse authlibInjectorResponse
-		err = json.Unmarshal(buf.Bytes(), &aliResponse)
-		if err != nil {
+		if err := json.NewDecoder(res.Body).Decode(&aliResponse); err != nil {
 			return FallbackAPIServer{}, err
 		}
 
-		sessionGetProfileByIDURL = aliLocation + "/sessionserver/session/minecraft/profile"
-		sessionVerifyURL = aliLocation + "/sessionserver/session/minecraft/hasJoined"
-		profilesGetManyByNameURL = aliLocation + "/api/profiles/minecraft"
+		aliLocation := res.Request.URL.String()
+		root := strings.TrimRight(aliLocation, "/")
+		session := aliResponse.ServerRoutes.base("sessionserver.mojang.com", root+"/sessionserver")
+		account := aliResponse.ServerRoutes.base("api.mojang.com", root+"/api")
+		sessionGetProfileByIDURL = session + "/session/minecraft/profile"
+		sessionVerifyURL = session + "/session/minecraft/hasJoined"
+		profilesGetManyByNameURL = account + "/profiles/minecraft"
 
 		// TODO https://github.com/yushijinhun/authlib-injector/pull/279
 		fetchedPublicKeys, err := authlibInjectorPublicKeys(aliResponse.SignaturePublickey)
