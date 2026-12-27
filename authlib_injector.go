@@ -57,13 +57,48 @@ func (routes *authlibInjectorRoutes) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	*routes = make(authlibInjectorRoutes, len(entries))
-	for host, entry := range entries {
+	for key, entry := range entries {
 		var destination string
-		if json.Unmarshal(entry, &destination) == nil && validRouteDestination(destination) {
-			(*routes)[host] = destination
+		normalized, ok := normalizeRouteKey(key)
+		if ok && json.Unmarshal(entry, &destination) == nil && validRouteDestination(destination) {
+			(*routes)[normalized] = destination
 		}
 	}
 	return nil
+}
+
+var routeHosts = mapset.NewSet(
+	"api.mojang.com", "authserver.mojang.com", "sessionserver.mojang.com",
+	"api.minecraftservices.com", "discovery.minecraftservices.com",
+	"signaling-afd.franchise.minecraft-services.net", "mcoapi.minecraft.net",
+	"pc.realms.minecraft.net", "www.minecraft.net",
+)
+
+var routeKey = regexp.MustCompile(`^(?:(https?|wss?)://)?([^:/]+)(?::([1-9][0-9]{0,4}))?$`)
+
+// normalizeRouteKey lowercases a key and adds the default port when only a scheme is given.
+func normalizeRouteKey(key string) (string, bool) {
+	key = strings.ToLower(key)
+	match := routeKey.FindStringSubmatch(key)
+	if match == nil || !routeHosts.Contains(match[2]) {
+		return "", false
+	}
+	scheme, port := match[1], match[3]
+	if port != "" {
+		if n, _ := strconv.Atoi(port); n > 65535 {
+			return "", false
+		}
+	} else if scheme != "" {
+		key += ":" + routeDefaultPort(scheme)
+	}
+	return key, true
+}
+
+func routeDefaultPort(scheme string) string {
+	if scheme == "http" || scheme == "ws" {
+		return "80"
+	}
+	return "443"
 }
 
 var routeHostname = regexp.MustCompile(`(?i)^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.?$`)
@@ -95,17 +130,20 @@ func validRouteDestination(destination string) bool {
 	return routeHostname.MatchString(u.Hostname())
 }
 
+// base resolves the route for https://host, preferring the most specific key.
 func (routes authlibInjectorRoutes) base(host, fallback string) string {
-	destination, ok := routes[host]
-	if !ok {
-		return fallback
+	for _, key := range []string{"https://" + host + ":443", host + ":443", host} {
+		destination, ok := routes[key]
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(destination, "//") {
+			scheme, _, _ := strings.Cut(fallback, ":")
+			return scheme + ":" + destination
+		}
+		return destination
 	}
-
-	if strings.HasPrefix(destination, "//") {
-		scheme, _, _ := strings.Cut(fallback, ":")
-		return scheme + ":" + destination
-	}
-	return destination
+	return fallback
 }
 
 type authlibInjectorResponse struct {

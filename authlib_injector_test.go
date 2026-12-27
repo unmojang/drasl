@@ -79,6 +79,46 @@ func TestFallbackServerRoutes(t *testing.T) {
 	}
 }
 
+func TestQualifiedServerRouteKeys(t *testing.T) {
+	t.Parallel()
+	const session = "sessionserver.mojang.com"
+	var routes authlibInjectorRoutes
+	data := Unwrap(json.Marshal(map[string]string{
+		"HTTPS://" + session:           "//scheme.example.org",
+		"ws://" + session:              "//ws.example.org",
+		"wss://" + session + ":8443":   "//wss.example.org",
+		"http://" + session:            "//http.example.org",
+		"https://" + session + ":8080": "//other-port.example.org",
+		session + ":443":               "//port.example.org",
+		session:                        "//bare.example.org",
+		"https://" + session + ":0443": "//invalid.example.org",
+		"https://" + session + "/":     "//invalid.example.org",
+		"ftp://" + session:             "//invalid.example.org",
+		session + ":65536":             "//invalid.example.org",
+		"example.org":                  "//invalid.example.org",
+	}))
+	assert.NoError(t, json.Unmarshal(data, &routes))
+	assert.Equal(t, authlibInjectorRoutes{
+		"https://" + session + ":443":  "//scheme.example.org",
+		"ws://" + session + ":80":      "//ws.example.org",
+		"wss://" + session + ":8443":   "//wss.example.org",
+		"http://" + session + ":80":    "//http.example.org",
+		"https://" + session + ":8080": "//other-port.example.org",
+		session + ":443":               "//port.example.org",
+		session:                        "//bare.example.org",
+	}, routes)
+
+	for _, want := range []string{"scheme", "port", "bare"} {
+		assert.Equal(t, "https://"+want+".example.org", routes.base(session, "https://legacy"))
+		for key, value := range routes {
+			if value == "//"+want+".example.org" {
+				delete(routes, key)
+			}
+		}
+	}
+	assert.Equal(t, "https://legacy", routes.base(session, "https://legacy"))
+}
+
 func TestFallbackRouteDiscovery(t *testing.T) {
 	t.Parallel()
 	mux := http.NewServeMux()
